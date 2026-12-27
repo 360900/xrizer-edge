@@ -927,9 +927,12 @@ impl vr::IVRCompositor029_Interface for Compositor {
         &self,
         _eEye: vr::EVREye,
         _pD3D11DeviceOrResource: *mut std::ffi::c_void,
-        _ppD3D11ShaderResourceView: *mut *mut std::ffi::c_void,
+        ppD3D11ShaderResourceView: *mut *mut std::ffi::c_void,
     ) -> vr::EVRCompositorError {
         crate::warn_unimplemented!("GetMirrorTextureD3D11");
+        if let Some(srv) = unsafe { ppD3D11ShaderResourceView.as_mut() } {
+            *srv = std::ptr::null_mut();
+        }
         vr::EVRCompositorError::IncompatibleVersion
     }
     fn SuspendRendering(&self, bSuspend: bool) {
