@@ -55,7 +55,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, Once, OnceLock, RwLock, RwLockReadGuard};
 
 new_key_type! {
     struct InputSourceKey;
@@ -1227,6 +1227,7 @@ pub struct InputSessionData {
     /// The raw input of render model components, see [components].
     component_actions: OnceLock<components::ComponentActionData>,
     pose_data: PoseData,
+    gaze_space: RwLock<Option<xr::Space>>,
     devices: RwLock<TrackedDeviceList>,
     action_sources: OnceLock<ActionSources>,
     priority_masks: Mutex<PriorityMasks>,
@@ -1272,11 +1273,28 @@ impl InputSessionData {
             estimated_skeleton_actions: OnceLock::new(),
             component_actions: OnceLock::new(),
             pose_data: PoseData::new(instance, paths.left, paths.right),
+            gaze_space: RwLock::new(None),
             devices: RwLock::new(TrackedDeviceList::new(session, hand_tracking)),
             action_sources: OnceLock::new(),
             priority_masks: Mutex::default(),
             gamepad_profile: Mutex::new(xr::Path::NULL),
         }
+    }
+
+    pub(crate) fn eye_gaze_location(
+        &self,
+        session: &xr::Session<xr::AnyGraphics>,
+        base: &xr::Space,
+        time: xr::Time,
+    ) -> Option<xr::SpaceLocation> {
+        let action = self.pose_data.eye_gaze.as_ref()?;
+        let mut slot = self.gaze_space.write().unwrap();
+        if slot.is_none() {
+            *slot = action
+                .create_space(session, xr::Path::NULL, xr::Posef::IDENTITY)
+                .ok();
+        }
+        slot.as_ref()?.locate(base, time).ok()
     }
 
     fn hand_mask(&self, key: ActionKey) -> Option<HandMask> {
@@ -4435,9 +4453,37 @@ impl ManifestLoadedActions {
     }
 }
 
+fn create_eye_gaze_action(
+    instance: &xr::Instance,
+    set: &xr::ActionSet,
+) -> Option<xr::Action<xr::Posef>> {
+    match try_create_eye_gaze_action(instance, set) {
+        Ok(action) => Some(action),
+        Err(err) => {
+            static SETUP_FAILED: Once = Once::new();
+            SETUP_FAILED.call_once(|| {
+                warn!("eye-tracked foveation: setting up the gaze action failed: {err:?}")
+            });
+            None
+        }
+    }
+}
+
+fn try_create_eye_gaze_action(
+    instance: &xr::Instance,
+    set: &xr::ActionSet,
+) -> xr::Result<xr::Action<xr::Posef>> {
+    let action = set.create_action("eye-gaze", "Eye Gaze", &[])?;
+    let profile = instance.string_to_path("/interaction_profiles/ext/eye_gaze_interaction")?;
+    let gaze = instance.string_to_path("/user/eyes_ext/input/gaze_ext/pose")?;
+    instance.suggest_interaction_profile_bindings(profile, &[xr::Binding::new(&action, gaze)])?;
+    Ok(action)
+}
+
 struct PoseData {
     set: xr::ActionSet,
     grip: xr::Action<xr::Posef>,
+    eye_gaze: Option<xr::Action<xr::Posef>>,
     left_space: HandSpace,
     right_space: HandSpace,
 }
@@ -4450,9 +4496,11 @@ impl PoseData {
         let grip = set
             .create_action("grip-pose", "Grip Pose", &[left_path, right_path])
             .unwrap();
+        let eye_gaze = create_eye_gaze_action(instance, &set);
         Self {
             set,
             grip,
+            eye_gaze,
             left_space: HandSpace {
                 hand: Hand::Left,
                 hand_path: left_path,
