@@ -15,7 +15,7 @@ use openvr as vr;
 use openxr as xr;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 #[derive(Copy, Clone)]
 pub struct ViewData {
@@ -455,6 +455,55 @@ fn parallel_fov(fov: xr::Fovf, canting: Quat) -> xr::Fovf {
     }
 }
 
+fn center_for_projection(direction: Vec3, projection: &vr::HmdMatrix44_t) -> Option<[f32; 2]> {
+    let length = direction.length();
+    if !(length > 0.0) {
+        return None;
+    }
+    let d = direction / length;
+    let m = &projection.m;
+    let x = m[0][0] * d.x + m[0][1] * d.y + m[0][2] * d.z;
+    let y = m[1][0] * d.x + m[1][1] * d.y + m[1][2] * d.z;
+    let w = m[3][0] * d.x + m[3][1] * d.y + m[3][2] * d.z;
+    if !(w > 1e-4) || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some([(x / w).clamp(-1.0, 1.0), (y / w).clamp(-1.0, 1.0)])
+}
+
+fn eye_of_projection(
+    projection: &vr::HmdMatrix44_t,
+    left: &vr::HmdMatrix44_t,
+    right: &vr::HmdMatrix44_t,
+) -> i32 {
+    let terms = |m: &vr::HmdMatrix44_t| {
+        let sign = if m.m[1][1] < 0.0 { -1.0 } else { 1.0 };
+        [m.m[0][0], m.m[0][2], sign * m.m[1][1], sign * m.m[1][2]]
+    };
+    let distance = |eye: &vr::HmdMatrix44_t| {
+        let a = terms(projection);
+        let b = terms(eye);
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .sum::<f32>()
+    };
+    let to_left = distance(left);
+    let to_right = distance(right);
+    if (to_left - to_right).abs() <= 1e-4 {
+        return -1;
+    }
+    if to_left < to_right {
+        0
+    } else {
+        1
+    }
+}
+
+fn gaze_in_eye(gaze_in_head: Quat, eye_in_head: Quat) -> Vec3 {
+    eye_in_head.inverse() * (gaze_in_head * Vec3::new(0.0, 0.0, -1.0))
+}
+
 #[derive(macros::InterfaceImpl)]
 #[interface = "IVRSystem"]
 #[versions(026, 023, 022, 021, 020, 019, 017, 016, 015, 014, 012, 011, 010, 009)]
@@ -607,6 +656,48 @@ impl System {
         let session = self.openxr.session_data.get();
         let mut views = self.views.lock().unwrap();
         views.canting(&session, &self.openxr)[view_index(eye)]
+    }
+
+    fn gaze_in_head(&self) -> Option<Quat> {
+        let session = self.openxr.session_data.get();
+        let location = session.input_data.eye_gaze_location(
+            &session.session,
+            &session.view_space,
+            self.openxr.get_display_time(),
+        )?;
+        if !location
+            .location_flags
+            .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+        {
+            static NO_GAZE: Once = Once::new();
+            NO_GAZE.call_once(|| {
+                warn!("eye-tracked foveation: no eye gaze, the game keeps its own foveation centre")
+            });
+            return None;
+        }
+        static GAZE_LOGGED: Once = Once::new();
+        GAZE_LOGGED.call_once(|| {
+            info!("eye-tracked foveation: the game gets the eye gaze")
+        });
+        let o = location.pose.orientation;
+        Some(Quat::from_xyzw(o.x, o.y, o.z, o.w))
+    }
+
+    fn foveation_centres(&self) -> Option<([f32; 2], [f32; 2])> {
+        let gaze = self.gaze_in_head()?;
+        let left_projection =
+            vr::IVRSystem026_Interface::GetProjectionMatrix(self, vr::EVREye::Left, 0.1, 100.0);
+        let right_projection =
+            vr::IVRSystem026_Interface::GetProjectionMatrix(self, vr::EVREye::Right, 0.1, 100.0);
+        let left = center_for_projection(
+            gaze_in_eye(gaze, self.view_canting(vr::EVREye::Left)),
+            &left_projection,
+        )?;
+        let right = center_for_projection(
+            gaze_in_eye(gaze, self.view_canting(vr::EVREye::Right)),
+            &right_projection,
+        )?;
+        Some((left, right))
     }
 
     /// Copies an event into an app provided buffer, which may be an older, smaller VREvent_t.
@@ -1040,18 +1131,67 @@ impl vr::IVRSystem026_Interface for System {
 
     fn GetEyeTrackedFoveationCenter(
         &self,
-        _: *mut openvr::HmdVector2_t,
-        _: *mut openvr::HmdVector2_t,
+        p_ndc_left: *mut openvr::HmdVector2_t,
+        p_ndc_right: *mut openvr::HmdVector2_t,
     ) -> bool {
-        crate::warn_unimplemented!("GetEyeTrackedFoveationCenter");
+        unsafe {
+            if !p_ndc_left.is_null() {
+                *p_ndc_left = openvr::HmdVector2_t { v: [0.0; 2] };
+            }
+            if !p_ndc_right.is_null() {
+                *p_ndc_right = openvr::HmdVector2_t { v: [0.0; 2] };
+            }
+        }
+        if p_ndc_left.is_null() || p_ndc_right.is_null() {
+            return false;
+        }
+        if let Some((left, right)) = self.foveation_centres() {
+            unsafe {
+                *p_ndc_left = openvr::HmdVector2_t { v: left };
+                *p_ndc_right = openvr::HmdVector2_t { v: right };
+            }
+            return true;
+        }
         false
     }
+
     fn GetEyeTrackedFoveationCenterForProjection(
         &self,
-        _: *const openvr::HmdMatrix44_t,
-        _: *mut openvr::HmdVector2_t,
+        p_proj_mat: *const openvr::HmdMatrix44_t,
+        p_ndc: *mut openvr::HmdVector2_t,
     ) -> bool {
-        crate::warn_unimplemented!("GetEyeTrackedFoveationCenterForProjection");
+        unsafe {
+            if !p_ndc.is_null() {
+                *p_ndc = openvr::HmdVector2_t { v: [0.0; 2] };
+            }
+        }
+        if p_proj_mat.is_null() || p_ndc.is_null() {
+            return false;
+        }
+        let Some(gaze) = self.gaze_in_head() else {
+            return false;
+        };
+        let projection = unsafe { &*p_proj_mat };
+        let left_projection =
+            vr::IVRSystem026_Interface::GetProjectionMatrix(self, vr::EVREye::Left, 0.1, 100.0);
+        let right_projection =
+            vr::IVRSystem026_Interface::GetProjectionMatrix(self, vr::EVREye::Right, 0.1, 100.0);
+        let eye = eye_of_projection(projection, &left_projection, &right_projection);
+        let eye_in_head = if eye < 0 {
+            Quat::IDENTITY
+        } else {
+            self.view_canting(if eye == 0 {
+                vr::EVREye::Left
+            } else {
+                vr::EVREye::Right
+            })
+        };
+        if let Some(centre) = center_for_projection(gaze_in_eye(gaze, eye_in_head), projection) {
+            unsafe {
+                *p_ndc = openvr::HmdVector2_t { v: centre };
+            }
+            return true;
+        }
         false
     }
 
